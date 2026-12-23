@@ -1,6 +1,6 @@
 # Run from PowerShell 7 with Git, Rustup and Binaryen installed.
 $ErrorActionPreference = 'Stop'
-$revision = '3b302f7453b153f6c09f8a2223ecf631cc49bb5b'
+$revision = '2f4b403f883eb9c4ec4b554dd13e7f0cd372a3a3'
 $sdk = Join-Path $PSScriptRoot '.sunbird'
 $plugin = Join-Path $PSScriptRoot 'plugins/force-owner-crown'
 $out = Join-Path $PSScriptRoot 'dist'
@@ -15,8 +15,11 @@ if (!$env:WASM_OPT) { Get-Command wasm-opt -ErrorAction Stop | Out-Null }
 if (!(Test-Path -LiteralPath "$sdk/.git")) {
     Invoke-Checked git init --quiet $sdk
 }
-if (!(Test-Path -LiteralPath "$sdk/crates/sdk/Cargo.toml")) {
-    Invoke-Checked git -C $sdk fetch --depth=1 https://github.com/sunbird-tools/sunbird.git $revision
+if ((git -C $sdk rev-parse --verify --quiet HEAD) -ne $revision) {
+    if (git -C $sdk status --porcelain --untracked-files=no) {
+        throw "The SDK checkout has local edits. Preserve them before updating .sunbird."
+    }
+    Invoke-Checked git -C $sdk fetch --depth=1 https://github.com/ImmortalWhisper/sunbird.git $revision
     Invoke-Checked git -C $sdk checkout --detach $revision
 }
 if ((git -C $sdk rev-parse HEAD) -ne $revision) {

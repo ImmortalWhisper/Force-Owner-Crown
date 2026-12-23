@@ -1,147 +1,230 @@
-use std::cell::RefCell;
+//! Adapted from Selene's Always Owner Crown. Only Discord draws the indicator.
+
+use std::{
+   cell::RefCell,
+   collections::HashMap,
+};
 
 use sunbird::plugin::{
-    host::{defer, now, sleep},
-    stores::{Cell, sql},
-    ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, current_place, decorate},
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      current_user,
+      defer,
+      sleep,
+   },
+   json::Value,
+   stores::{
+      Cell,
+      sql,
+   },
+   ui::{
+      Mounted,
+      set_member_owners,
+   },
 };
-use sunbird_sdk::Decoration;
+use sunbird_sdk::Event;
 
-const GOLD: u32 = 0xFFF0_B232;
-const POLL_MS: u32 = 500;
-const REFRESH_MS: u64 = 15_000;
+#[derive(Clone, Copy, sunbird_sdk::Tag)]
+enum Hook {
+   Warm,
+   Ready,
+   Guild,
+   Leave,
+}
 
-struct Crown {
-    member: Decorator,
-    channel: Option<u64>,
-    owner: Option<u64>,
-    generation: u64,
-    next_check: u64,
+#[derive(Default)]
+struct State {
+   subscriptions: Vec<Subscription>,
+   list:          Option<Mounted>,
+   // A tombstone keeps an old local row from restoring a departed guild.
+   owners:        HashMap<u64, Option<u64>>,
+   generation:    u64,
+   changed:       bool,
 }
 
 thread_local! {
-    static CROWN: RefCell<Option<Crown>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-impl Crown {
-    // Sunbird caches the decoration by user ID, even across guild changes.
-    fn show(&mut self, owner: Option<u64>) {
-        if self.owner != owner {
-            let previous = std::mem::replace(&mut self.owner, owner);
-            for user in previous.into_iter().chain(owner) {
-                self.member.invalidate(Some(user));
+impl State {
+   fn reset(&mut self) {
+      self.generation = self.generation.wrapping_add(1);
+      self.owners.clear();
+      self.changed = true;
+   }
+
+   fn guild(&mut self, guild: &Value) {
+      let Some(id) = guild
+         .get("id")
+         .and_then(|v| v.unsigned())
+         .filter(|&n| n != 0)
+      else {
+         return;
+      };
+      if let Some(owner) = guild
+         .get("properties")
+         .and_then(|p| p.get("owner_id"))
+         .and_then(|v| v.unsigned())
+         .or_else(|| guild.get("owner_id").and_then(|v| v.unsigned()))
+         .filter(|&n| n != 0)
+      {
+         self.changed |= self.owners.insert(id, Some(owner)) != Some(Some(owner));
+      }
+   }
+
+   fn publish(&mut self) {
+      if !self.changed {
+         return;
+      }
+      let owners = self
+         .owners
+         .iter()
+         .filter_map(|(&guild, &owner)| Some((guild, owner?)))
+         .collect::<Vec<_>>();
+      if let Ok(list) = set_member_owners(&owners) {
+         self.list = Some(list);
+         self.changed = false;
+      } else {
+         self.list = None;
+      }
+   }
+}
+
+fn number(cell: &Cell) -> Option<u64> {
+   match cell {
+      Cell::Text(s) => s.parse().ok(),
+      Cell::Integer(n) => u64::try_from(*n).ok(),
+      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.parse().ok(),
+      _ => None,
+   }
+   .filter(|&n| n != 0)
+}
+
+// A login can race the local guild store. Fill gaps without ever overriding
+// a newer ownership event, and stop as soon as the snapshot is complete.
+async fn preload(generation: u64) {
+   const QUERY: &str = include_str!("owner.sql");
+   let account = current_user();
+   for delay in [0, 100, 250, 500, 1_000, 2_000, 4_000] {
+      if delay != 0 {
+         sleep(delay).await;
+      }
+      if account != current_user() || STATE.with_borrow(|s| s.generation != generation) {
+         return;
+      }
+      let Ok(rows) = sql(QUERY.to_owned(), Vec::new()).await else {
+         continue;
+      };
+      if account != current_user() {
+         return;
+      }
+      let done = STATE.with_borrow_mut(|s| {
+         if generation != s.generation {
+            return true;
+         }
+         let mut complete = !rows.rows.is_empty();
+         for row in rows.rows {
+            let [key, owner] = row.as_slice() else {
+               continue;
+            };
+            let Some(guild) = number(key) else { continue };
+            if let std::collections::hash_map::Entry::Vacant(slot) = s.owners.entry(guild) {
+               if let Some(user) = number(owner) {
+                  slot.insert(Some(user));
+                  s.changed = true;
+               } else {
+                  complete = false;
+               }
             }
-        }
-    }
-
-    fn switch_to(&mut self, channel: Option<u64>) {
-        self.generation = self.generation.wrapping_add(1);
-        self.channel = channel;
-        self.next_check = 0;
-        self.show(None);
-    }
-}
-
-async fn owner_of(channel: u64) -> Option<u64> {
-    let result = sql(
-        include_str!("owner.sql").to_owned(),
-        vec![format!("{channel:020}")],
-    )
-    .await
-    .ok()?;
-    let id = match result.rows.first()?.first()? {
-        Cell::Text(value) => value.parse().ok()?,
-        Cell::Integer(value) => u64::try_from(*value).ok()?,
-        _ => return None,
-    };
-    (id != 0).then_some(id)
-}
-
-async fn refresh() {
-    let channel = current_place().channel.filter(|&id| id != 0);
-    let request = CROWN.with_borrow_mut(|state| {
-        let crown = state.as_mut()?;
-        if channel != crown.channel {
-            crown.switch_to(channel);
-        }
-        let id = channel?;
-        (now() >= crown.next_check).then_some((id, crown.generation))
-    });
-    let Some((id, generation)) = request else {
-        return;
-    };
-    let owner = owner_of(id).await;
-    let active = current_place().channel;
-    CROWN.with_borrow_mut(|state| {
-        let Some(crown) = state.as_mut() else { return };
-        // An account switch or a new channel can race the async lookup.
-        if generation != crown.generation || active != Some(id) {
-            return;
-        }
-        crown.show(owner);
-        crown.next_check = now() + if owner.is_some() { REFRESH_MS } else { 5_000 };
-    });
+         }
+         s.publish();
+         complete
+      });
+      if done {
+         break;
+      }
+   }
 }
 
 struct ForceOwnerCrown;
 
 #[sunbird_sdk::plugin(
-    platform: "desktop",
-    grants: [gateway],
-    description: "Shows a gold crown next to the server owner in the member list.",
-    version: "1.0.0",
-    author: "ImmortalWhisper",
+   platform: "windows",
+   grants: [gateway],
+   description: "Shows Discord's built-in owner crown in server member lists on Windows x64.",
+   version: "2.0.0",
+   author: "ImmortalWhisper",
+   tags: Hook,
 )]
 impl Plugin for ForceOwnerCrown {
-    async fn init() -> Result<(), String> {
-        let member = decorate(0, Decoration::MemberName.name(), 0)?;
-        CROWN.set(Some(Crown {
-            member,
-            channel: None,
-            owner: None,
-            generation: 0,
-            next_check: 0,
-        }));
-        defer(0, 0);
-        Ok(())
-    }
+   async fn init() -> Result<(), String> {
+      let list = set_member_owners(&[])
+         .map_err(|err| format!("Native owner crowns require a compatible Sunbird build on Windows x64 ({})", err.name()))?;
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut subscriptions = Vec::new();
+      for (tag, event) in [
+         (Hook::Ready, Event::Ready),
+         (Hook::Guild, Event::GuildCreate),
+         (Hook::Guild, Event::GuildUpdate),
+         (Hook::Leave, Event::GuildDelete),
+      ] {
+         if let Ok(sub) = subscribe(tag.into(), event.name(), all) {
+            subscriptions.push(sub);
+         }
+      }
+      STATE.with_borrow_mut(|s| {
+         s.list = Some(list);
+         s.subscriptions = subscriptions;
+      });
+      defer(Hook::Warm.into(), 0);
+      Ok(())
+   }
 
-    async fn deferred(_tag: u32, _id: u64) {
-        // The desktop SDK has no channel-change notification. Keep database
-        // work outside the synchronous per-member rendering callback.
-        loop {
-            refresh().await;
-            sleep(POLL_MS).await;
-        }
-    }
+   async fn deferred(_tag: Hook, generation: u64) {
+      preload(generation).await;
+   }
 
-    async fn account_switched(_user: u64) {
-        CROWN.with_borrow_mut(|state| {
-            if let Some(crown) = state {
-                crown.switch_to(None);
-            }
-        });
-    }
+   async fn account_switched(_user: u64) {
+      STATE.with_borrow_mut(|s| {
+         s.reset();
+         s.publish();
+         defer(Hook::Warm.into(), s.generation);
+      });
+   }
 
-    fn render(_tag: u32, user: u64) -> Option<Rendered> {
-        let channel = CROWN.with_borrow(|state| {
-            let crown = state.as_ref()?;
-            (crown.owner == Some(user)).then_some(crown.channel?)
-        })?;
-        if current_place().channel != Some(channel) {
-            return None;
-        }
-        Some(Rendered {
-            pieces: vec![Piece {
-                text: "♛".to_owned(),
-                color: Some(GOLD),
-                icons: vec![Glyph {
-                    art: GlyphArt::Svg(include_str!("crown.svg").to_owned()),
-                    color: Some(GOLD),
-                    uri: None,
-                }],
-            }],
-            tint: None,
-        })
-    }
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      let json = payload.json();
+      STATE.with_borrow_mut(|s| {
+         match tag {
+            Hook::Ready => {
+               s.reset();
+               if let Some(guilds) = json.get("guilds") {
+                  for guild in guilds.items() {
+                     s.guild(&guild);
+                  }
+               }
+               defer(Hook::Warm.into(), s.generation);
+            },
+            Hook::Guild => s.guild(&json),
+            Hook::Leave => {
+               if json.get("unavailable").and_then(|v| v.boolean()) != Some(true)
+                  && let Some(id) = json.get("id").and_then(|v| v.unsigned())
+               {
+                  s.changed |= s.owners.insert(id, None) != Some(None);
+               }
+            },
+            Hook::Warm => return,
+         }
+         s.publish();
+      });
+   }
 }
