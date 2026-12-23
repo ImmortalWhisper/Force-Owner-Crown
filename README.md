@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This project has moved to **[ForceOwnerCrown in Sunbird-Plugins](https://github.com/ImmortalWhisper/Sunbird-Plugins/tree/main/plugins/ForceOwnerCrown)**. Find [current downloads and compatibility notes](https://github.com/ImmortalWhisper/Sunbird-Plugins#readme) there. This archive keeps previous releases available.
+
 # Force Owner Crown
 
 Enables Discord’s built-in owner crown in the server member list on Windows x64. Discord provides the icon, translated tooltip, spacing and theme. Version 2 removes the custom SVG and channel polling from version 1.
